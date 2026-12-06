@@ -9,6 +9,194 @@ import org.junit.Test
 
 class EditorStateInlayHintsTest {
     @Test
+    fun typingAndBackspacingAfterHintOnSameLine_shouldKeepHintsAndLayoutGeneration() {
+        val buffer = RopeTextBuffer("call(1);")
+        val state = EditorState(buffer)
+        val hint = EditorInlayHint(0, 5, "value:", EditorInlayHintKind.PARAMETER)
+        state.replaceInlayHintsInLines(0..0, listOf(hint), buffer.version)
+        val hintsByLine = state.inlayHintsByLine
+        val layoutGeneration = state.inlayHintsVersion
+
+        repeat(4) {
+            buffer.insert(buffer.length, "x")
+            assertThat(state.inlayHintsByLine).isSameInstanceAs(hintsByLine)
+            assertThat(state.inlayHints).containsExactly(hint)
+            assertThat(state.inlayHintsDocumentVersion).isEqualTo(buffer.version)
+            assertThat(state.inlayHintsVersion).isEqualTo(layoutGeneration)
+            buffer.delete(buffer.length - 1, buffer.length)
+            assertThat(state.inlayHintsByLine).isSameInstanceAs(hintsByLine)
+            assertThat(state.inlayHintsDocumentVersion).isEqualTo(buffer.version)
+            assertThat(state.inlayHintsVersion).isEqualTo(layoutGeneration)
+        }
+    }
+
+    @Test
+    fun replacingArgument_shouldKeepItsLabelAndMoveLaterHint() {
+        val buffer = RopeTextBuffer("call(1, 2)")
+        val state = EditorState(buffer)
+        val first = EditorInlayHint(0, 5, "first:", EditorInlayHintKind.PARAMETER)
+        val second = EditorInlayHint(0, 8, "second:", EditorInlayHintKind.PARAMETER)
+        state.replaceInlayHintsInLines(0..0, listOf(first, second), buffer.version)
+
+        buffer.replace(5, 6, "123")
+
+        assertThat(state.inlayHints).containsExactly(first, second.copy(column = 10)).inOrder()
+        assertThat(state.inlayHintsByLine[0]).containsExactlyElementsIn(state.inlayHints).inOrder()
+        assertThat(state.inlayHintsDocumentVersion).isEqualTo(buffer.version)
+        val layoutGeneration = state.inlayHintsVersion
+        state.replaceInlayHintsInLines(0..0, listOf(first, second.copy(column = 10)), buffer.version)
+        assertThat(state.inlayHintsVersion).isEqualTo(layoutGeneration)
+
+        buffer.replace(5, 8, "1")
+
+        assertThat(state.inlayHints).containsExactly(first, second).inOrder()
+    }
+
+    @Test
+    fun replacingAcrossAnchors_shouldDropOnlyInteriorHints() {
+        val buffer = RopeTextBuffer("call(1, 2, 3)")
+        val state = EditorState(buffer)
+        val hints = listOf(5, 8, 11).map { column ->
+            EditorInlayHint(0, column, "parameter-$column:", EditorInlayHintKind.PARAMETER)
+        }
+        state.replaceInlayHintsInLines(0..0, hints, buffer.version)
+
+        buffer.replace(6, 10, "x")
+
+        assertThat(state.inlayHints).containsExactly(hints[0], hints[2].copy(column = 8)).inOrder()
+        assertThat(state.inlayHintsDocumentVersion).isEqualTo(buffer.version)
+    }
+
+    @Test
+    fun deletingPrefix_shouldMoveHintBackByUtf16Columns() {
+        val buffer = RopeTextBuffer("😀call(1)")
+        val state = EditorState(buffer)
+        val hint = EditorInlayHint(0, 7, "value:", EditorInlayHintKind.PARAMETER)
+        state.replaceInlayHintsInLines(0..0, listOf(hint), buffer.version)
+
+        buffer.delete(0, 2)
+
+        assertThat(state.inlayHints).containsExactly(hint.copy(column = 5))
+    }
+
+    @Test
+    fun splittingHintedLine_shouldKeepPrefixAndMoveSuffixHints() {
+        val buffer = RopeTextBuffer("call(1, 2)\ntail")
+        val state = EditorState(buffer)
+        val first = EditorInlayHint(0, 5, "first:", EditorInlayHintKind.PARAMETER)
+        val second = EditorInlayHint(0, 8, "second:", EditorInlayHintKind.PARAMETER)
+        val tail = EditorInlayHint(1, 4, ": int", EditorInlayHintKind.TYPE)
+        state.replaceInlayHintsInLines(0..1, listOf(first, second, tail), buffer.version)
+
+        buffer.insert(7, "\n  ")
+
+        assertThat(state.inlayHints)
+            .containsExactly(first, second.copy(line = 1, column = 3), tail.copy(line = 2)).inOrder()
+        assertThat(state.inlayHintsByLine.keys).containsExactly(0, 1, 2)
+    }
+
+    @Test
+    fun joiningHintedLines_shouldMergeBothHintBucketsAndRebaseSuffixColumns() {
+        val buffer = RopeTextBuffer("call(1,\n    2)")
+        val state = EditorState(buffer)
+        val first = EditorInlayHint(0, 5, "first:", EditorInlayHintKind.PARAMETER)
+        val second = EditorInlayHint(1, 4, "second:", EditorInlayHintKind.PARAMETER)
+        state.replaceInlayHintsInLines(0..1, listOf(first, second), buffer.version)
+
+        buffer.delete(7, 8)
+
+        val joinedHints = listOf(first, second.copy(line = 0, column = 11))
+        assertThat(state.inlayHints).containsExactlyElementsIn(joinedHints).inOrder()
+        assertThat(state.inlayHintsByLine.keys).containsExactly(0)
+        assertThat(state.inlayHintsByLine[0]).containsExactlyElementsIn(joinedHints).inOrder()
+    }
+
+    @Test
+    fun joiningCoincidentAnchors_shouldNotDoubleTheirVirtualWidth() {
+        val buffer = RopeTextBuffer("a\nb")
+        val state = EditorState(buffer)
+        val first = EditorInlayHint(0, 1, ": int", EditorInlayHintKind.TYPE)
+        val second = first.copy(line = 1, column = 0)
+        state.replaceInlayHintsInLines(0..1, listOf(first, second), buffer.version)
+
+        buffer.delete(1, 2)
+
+        assertThat(state.inlayHints).containsExactly(first)
+        assertThat(state.inlayHintsByLine[0]).containsExactly(first)
+    }
+
+    @Test
+    fun insertingAtTypeAnchor_shouldFollowExtendedIdentifierThroughUndoAndRedo() {
+        val buffer = RopeTextBuffer("auto value = 1;")
+        val state = EditorState(buffer)
+        val hint = EditorInlayHint(0, 10, ": int", EditorInlayHintKind.TYPE)
+        state.replaceInlayHintsInLines(0..0, listOf(hint), buffer.version)
+
+        buffer.insert(10, "Count")
+        assertThat(state.inlayHints).containsExactly(hint.copy(column = 15))
+
+        assertThat(buffer.undo()).isNotNull()
+        assertThat(state.inlayHints).containsExactly(hint)
+        assertThat(buffer.redo()).isNotNull()
+        assertThat(state.inlayHints).containsExactly(hint.copy(column = 15))
+        assertThat(state.inlayHintsDocumentVersion).isEqualTo(buffer.version)
+    }
+
+    @Test
+    fun insertingNewlineAtParameterAnchor_shouldFollowOriginalArgument() {
+        val buffer = RopeTextBuffer("call(1)")
+        val state = EditorState(buffer)
+        val hint = EditorInlayHint(0, 5, "value:", EditorInlayHintKind.PARAMETER)
+        state.replaceInlayHintsInLines(0..0, listOf(hint), buffer.version)
+
+        buffer.insert(5, "\n  ")
+
+        assertThat(state.inlayHints).containsExactly(hint.copy(line = 1, column = 2))
+        assertThat(state.inlayHintsByLine.keys).containsExactly(1)
+    }
+
+    @Test
+    fun delayedSameLineEdits_shouldRebaseFromEachEventCoordinates() {
+        val tasks = ArrayDeque<Runnable>()
+        val buffer = RopeTextBuffer("call(1)", changeExecutor = Executor { tasks.addLast(it) })
+        val state = EditorState(buffer)
+        val hint = EditorInlayHint(0, 5, "value:", EditorInlayHintKind.PARAMETER)
+        state.replaceInlayHintsInLines(0..0, listOf(hint), buffer.version)
+        val observedHints = mutableListOf<List<EditorInlayHint>>()
+        buffer.addChangeListener { observedHints += state.inlayHints }
+
+        buffer.insert(0, "aa")
+        buffer.insert(0, "\nzz")
+        tasks.removeFirst().run()
+
+        assertThat(observedHints).containsExactly(
+            listOf(hint.copy(column = 7)),
+            listOf(hint.copy(line = 1, column = 9)),
+        ).inOrder()
+        assertThat(state.inlayHintsDocumentVersion).isEqualTo(buffer.version)
+    }
+
+    @Test
+    fun replacementWithoutCompleteText_shouldDiscardUnverifiableAnchors() {
+        val buffer = RopeTextBuffer("call(1)")
+        var subscriber: TextChangeListener? = null
+        val partialEventBuffer = object : TextBuffer by buffer {
+            override fun addChangeListener(listener: TextChangeListener) { subscriber = listener }
+            override fun removeChangeListener(listener: TextChangeListener) { if (subscriber === listener) subscriber = null }
+        }
+        buffer.addChangeListener {
+            subscriber?.onTextChanged(it.copy(newText = "", hasCompleteNewText = false))
+        }
+        val state = EditorState(partialEventBuffer)
+        state.replaceInlayHintsInLines(0..0, listOf(EditorInlayHint(0, 5, "value:")), buffer.version)
+
+        buffer.replace(0, buffer.length, "replacement")
+
+        assertThat(state.inlayHints).isEmpty()
+        assertThat(state.inlayHintsDocumentVersion).isEqualTo(-1L)
+    }
+
+    @Test
     fun typingAtBottom_shouldKeepTopHintsAndTheirLayoutGeneration() {
         val buffer = RopeTextBuffer("call(1)\n\nbottom")
         val state = EditorState(buffer)
@@ -27,7 +215,7 @@ class EditorStateInlayHintsTest {
     }
 
     @Test
-    fun editingHintedLine_shouldInvalidateOnlyThatLine() {
+    fun insertingBeforeHintOnEditedLine_shouldMoveOnlyThatHint() {
         val buffer = RopeTextBuffer("call(1)\ncall(2)\ncall(3)")
         val state = EditorState(buffer)
         val hints = List(3) { EditorInlayHint(it, 5, "value:") }
@@ -35,7 +223,7 @@ class EditorStateInlayHintsTest {
 
         buffer.insert(buffer.positionToOffset(1, 5), "2")
 
-        assertThat(state.inlayHints).containsExactly(hints[0], hints[2]).inOrder()
+        assertThat(state.inlayHints).containsExactly(hints[0], hints[1].copy(column = 6), hints[2]).inOrder()
         assertThat(state.inlayHintsDocumentVersion).isEqualTo(buffer.version)
     }
 
@@ -105,7 +293,7 @@ class EditorStateInlayHintsTest {
     }
 
     @Test
-    fun multiLineReplacement_shouldDropEditedRowsAndShiftOnlyTheTail() {
+    fun multiLineReplacement_shouldKeepBoundaryHintAndShiftUntouchedTail() {
         val buffer = RopeTextBuffer("top\nfirst\nsecond\ntail")
         val state = EditorState(buffer)
         val hints = List(4) { EditorInlayHint(it, 1, "hint-$it") }
@@ -113,8 +301,8 @@ class EditorStateInlayHintsTest {
 
         buffer.replace(buffer.positionToOffset(1, 1), buffer.positionToOffset(2, 3), "x")
 
-        assertThat(state.inlayHints).containsExactly(hints[0], hints[3].copy(line = 2)).inOrder()
-        assertThat(state.inlayHintsByLine.keys).containsExactly(0, 2)
+        assertThat(state.inlayHints).containsExactly(hints[0], hints[1], hints[3].copy(line = 2)).inOrder()
+        assertThat(state.inlayHintsByLine.keys).containsExactly(0, 1, 2)
     }
 
     @Test
@@ -224,7 +412,7 @@ class EditorStateInlayHintsTest {
     }
 
     @Test
-    fun bufferChange_shouldDiscardHintsOnEditedLine() {
+    fun insertingAtParameterAnchor_shouldKeepHintBeforeArgument() {
         val buffer = RopeTextBuffer("call(1)")
         val state = EditorState(buffer)
         state.replaceInlayHintsInLines(
@@ -234,8 +422,8 @@ class EditorStateInlayHintsTest {
         )
         buffer.insert(5, "2")
 
-        assertThat(state.inlayHints).isEmpty()
-        assertThat(state.inlayHintsByLine).isEmpty()
+        assertThat(state.inlayHints).containsExactly(EditorInlayHint(0, 5, "value:", EditorInlayHintKind.PARAMETER))
+        assertThat(state.inlayHintsByLine.keys).containsExactly(0)
         assertThat(state.inlayHintsDocumentVersion).isEqualTo(buffer.version)
     }
 }

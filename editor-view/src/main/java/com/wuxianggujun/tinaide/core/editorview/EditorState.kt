@@ -433,7 +433,7 @@ class EditorState(
         private set
     var inlayHintsByLine by mutableStateOf<Map<Int, List<EditorInlayHint>>>(emptyMap())
         private set
-    // Displayed anchor version: unchanged lines may retain locally rebased hints until LSP refreshes them.
+    // Displayed anchor version: untouched anchors retain locally rebased hints until LSP refreshes them.
     var inlayHintsDocumentVersion by mutableStateOf(-1L)
         private set
     var diagnostics by mutableStateOf<List<EditorDiagnostic>>(emptyList())
@@ -604,31 +604,67 @@ class EditorState(
             clearInlayHints()
             return
         }
+        if (!change.hasCompleteNewText) {
+            // A streamed replacement does not provide the suffix column needed for rebasing.
+            clearInlayHints()
+            return
+        }
 
-        val startLine = change.startLine.coerceAtLeast(0)
-        val endLine = change.endLine.coerceAtLeast(startLine)
-        // Publication and rebasing keep this list ordered by line. Typing below all hints
-        // should advance only their anchor version, without copying maps or invalidating layout.
-        if (inlayHints.lastOrNull()?.line?.let { it >= startLine } == true) {
-            val updatedByLine = LinkedHashMap<Int, List<EditorInlayHint>>(inlayHintsByLine.size)
-            for ((line, hints) in inlayHintsByLine) {
-                // Conservatively discard the edited lines: their labels/columns may be invalid.
-                if (line in startLine..endLine) continue
-                val targetLine = if (line > endLine) line + change.lineDelta else line
-                if (targetLine < 0) continue
-                updatedByLine[targetLine] = if (targetLine == line) {
-                    hints
-                } else {
-                    hints.map { hint -> hint.copy(line = targetLine) }
-                }
+        // Hints are ordered by line/column. Editing after the last anchor, including on
+        // the same line, must not remove its virtual width or invalidate hint layouts.
+        val lastHint = inlayHints.lastOrNull()
+        if (
+            lastHint != null &&
+            (lastHint.line > change.startLine ||
+                (lastHint.line == change.startLine && lastHint.column >= change.startColumn))
+        ) {
+            val newEndLine = change.startLine + change.newLineBreakCount
+            val newEndColumn = if (change.newLineBreakCount == 0) {
+                change.startColumn + change.newTextLength
+            } else {
+                change.newTextLength - change.newText.lastIndexOf('\n') - 1
             }
-            if (updatedByLine != inlayHintsByLine) {
-                inlayHintsByLine = updatedByLine
-                inlayHints = updatedByLine.values.flatten()
+            val updatedHints = inlayHints.mapNotNull { hint ->
+                hint.rebaseAfterTextChange(change, newEndLine, newEndColumn)
+            }
+            if (updatedHints != inlayHints) {
+                // A newline deletion can merge two hint buckets, including their columns.
+                val normalizedHints = updatedHints.distinct()
+                    .sortedWith(compareBy(EditorInlayHint::line, EditorInlayHint::column, EditorInlayHint::label))
+                inlayHintsByLine = normalizedHints.groupBy(EditorInlayHint::line)
+                inlayHints = normalizedHints
                 inlayHintsVersion++
             }
         }
         inlayHintsDocumentVersion = changeVersion
+    }
+
+    private fun EditorInlayHint.rebaseAfterTextChange(
+        change: TextChange,
+        newEndLine: Int,
+        newEndColumn: Int,
+    ): EditorInlayHint? {
+        if (line < change.startLine || (line == change.startLine && column < change.startColumn)) return this
+        if (line > change.endLine) {
+            return if (change.lineDelta == 0) this else copy(line = line + change.lineDelta)
+        }
+        if (
+            line == change.startLine && column == change.startColumn &&
+            (change.oldTextLength > 0 ||
+                (kind == EditorInlayHintKind.PARAMETER && change.newLineBreakCount == 0))
+        ) {
+            // Keep the boundary label while replacing its argument. A parameter label
+            // also stays before text typed at its anchor; a type label follows insertion.
+            return this
+        }
+        if (line != change.endLine || column < change.endColumn) return null
+
+        val targetColumn = newEndColumn + (column - change.endColumn)
+        return if (line == newEndLine && column == targetColumn) {
+            this
+        } else {
+            copy(line = newEndLine, column = targetColumn)
+        }
     }
 
     private fun activeInlayHintsForLine(line: Int): List<EditorInlayHint> =

@@ -20,6 +20,51 @@ class EditorInlayHintLayoutTest {
     }
 
     @Test
+    fun sameLineSuffixEdit_shouldKeepHintPlacementAndExistingTextAdvances() {
+        val buffer = RopeTextBuffer("call(1);")
+        val state = EditorState(buffer)
+        state.updateMetrics(24f, 10f, 240f, 100f, 0f)
+        val hint = EditorInlayHint(0, 5, "value:", EditorInlayHintKind.PARAMETER)
+        state.replaceInlayHintsInLines(0..0, listOf(hint), buffer.version)
+        val cache = EditorLineLayoutCache()
+        val before = cache.getPrefixLayout(state, 0, buffer.getLine(0), buffer.version, paint)
+        buffer.addChangeListener { cache.applyTextChange(it, it.documentVersion) }
+
+        buffer.insert(buffer.length, "x")
+
+        val after = cache.getPrefixLayout(state, 0, buffer.getLine(0), buffer.version, paint)
+        assertThat(after.inlayHintPlacements).containsExactlyElementsIn(before.inlayHintPlacements)
+        for (column in 0..before.length) {
+            assertThat(after.textStartAdvance(column)).isWithin(0.01f).of(before.textStartAdvance(column))
+        }
+    }
+
+    @Test
+    fun wrappedArgumentEdit_shouldKeepHintWidthAndFollowingVisualRowsWhileWaitingForLsp() {
+        val buffer = RopeTextBuffer("call(1)\nbottom")
+        val state = EditorState(buffer, config = EditorConfig(wordWrap = true))
+        state.updateMetrics(24f, 10f, 240f, 100f, 0f)
+        val hint = EditorInlayHint(0, 5, "parameter:", EditorInlayHintKind.PARAMETER)
+        state.replaceInlayHintsInLines(0..0, listOf(hint), buffer.version)
+        val cache = EditorLineLayoutCache()
+        val before = cache.getPrefixLayout(state, 0, buffer.getLine(0), buffer.version, paint)
+        val followingVisualRow = state.visualLineForDocLine(1)
+        assertThat(followingVisualRow).isGreaterThan(1)
+        buffer.addChangeListener { cache.applyTextChange(it, it.documentVersion) }
+
+        buffer.replace(5, 6, "2")
+
+        val after = cache.getPrefixLayout(state, 0, buffer.getLine(0), buffer.version, paint)
+        assertThat(after.inlayHintPlacements).containsExactlyElementsIn(before.inlayHintPlacements)
+        assertThat(state.visualLineForDocLine(1)).isEqualTo(followingVisualRow)
+        assertThat(after.textStartAdvance(6)).isWithin(0.01f).of(before.textStartAdvance(6))
+        state.replaceInlayHintsInLines(0..1, listOf(hint), buffer.version)
+        assertThat(cache.getPrefixLayout(state, 0, buffer.getLine(0), buffer.version, paint))
+            .isSameInstanceAs(after)
+        assertThat(state.visualLineForDocLine(1)).isEqualTo(followingVisualRow)
+    }
+
+    @Test
     fun bottomEdit_shouldKeepTopHintWidthWrapRowsAndPrefixCache() {
         val buffer = RopeTextBuffer("call(1)\nbottom")
         val state = EditorState(buffer, config = EditorConfig(wordWrap = true))
