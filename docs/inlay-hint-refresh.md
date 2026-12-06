@@ -37,6 +37,19 @@
 合计 82 项全部通过，无失败、错误或跳过；`:core:editor-view:compileDebugKotlin` 通过。
 本轮未构建或安装 APK，设备观感尚未验收。
 
+## 连续输入性能契约
+
+Robolectric 测试 `EditorInlayHintTypingPerformanceTest` 覆盖 128 行、1,024 条提示、80 次交替输入／退格、32 行缓存视口、软换行，以及 2,048 字符长行。
+每个未编辑视口行必须复用原布局实例，提示集合与布局版本保持稳定；全局缓存失效会触发确定性断言失败，不设依赖机器性能的耗时阈值。
+每个场景在测试 stdout 输出预热后的 p50／p95／最大耗时（纳秒）。可选环境变量 `TINA_EDITOR_BENCHMARK_OUTPUT` 指定独立 UTF-8 JSON 报告目录。
+这些是宿主 JVM／Robolectric 计时，不代表真机帧时间或输入延迟。
+
+~~~bash
+./gradlew :core:editor-view:testDebugUnitTest --tests '*EditorInlayHintTypingPerformanceTest' --no-daemon --console=plain
+~~~
+
+2026-12-06 本地验证：本基准 3 项与 `EditorStateInlayHintsTest` 25 项、`EditorInlayHintLayoutTest` 10 项共 38 项全部通过，无失败、错误或跳过；三个场景各获得 2560/2560 次未编辑行布局实例复用。
+
 ## 真机验收
 
 1. 打开启用了 clangd 内联提示的 C/C++ 文件，保持顶部提示可见，在下方连续输入与退格。
